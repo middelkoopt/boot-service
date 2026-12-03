@@ -9,10 +9,13 @@ import (
 	"context"
 	"fmt"
 	"log"
+	"strconv"
+	"strings"
 	"time"
 
 	v1 "github.com/openchami/boot-service/apis/boot.openchami.io/v1"
 	"github.com/openchami/boot-service/pkg/client"
+	"github.com/openchami/boot-service/pkg/validation"
 )
 
 // IntegrationService provides HSM integration for the boot service
@@ -94,7 +97,7 @@ func (s *IntegrationService) SyncNodesFromHSM(ctx context.Context) error {
 	// Filter for compute nodes
 	var computeNodes []HSMComponent
 	for _, comp := range components {
-		if comp.Type == "Node" && (comp.Role == "Compute" || comp.Role == "Application") {
+		if isSyncedNode(comp) {
 			computeNodes = append(computeNodes, comp)
 		}
 	}
@@ -108,12 +111,7 @@ func (s *IntegrationService) SyncNodesFromHSM(ctx context.Context) error {
 	}
 
 	// Create MAC address lookup map
-	macMap := make(map[string]string) // componentID -> MAC
-	for _, iface := range interfaces {
-		if iface.Type == "Node" {
-			macMap[iface.ComponentID] = iface.MACAddress
-		}
-	}
+	macMap := bootMACs(interfaces) // componentID -> MAC
 
 	memberships, err := s.hsmClient.GetMemberships(ctx)
 	if err != nil {
@@ -175,18 +173,8 @@ func (s *IntegrationService) syncNode(ctx context.Context, comp HSMComponent, ma
 	// Check if node already exists
 	existing, exists := existingMap[comp.ID]
 
-	// Get MAC address for this component
-	bootMAC := macMap[comp.ID]
-
 	// Create node spec from HSM data
-	nodeSpec := v1.NodeSpec{
-		XName:   comp.ID,
-		NID:     comp.NID,
-		BootMAC: bootMAC,
-		Role:    comp.Role,
-		SubRole: comp.SubRole,
-		Groups:  groups,
-	}
+	nodeSpec := nodeSpecFromHSM(comp, macMap[comp.ID], groups)
 
 	if exists {
 		// Update existing node if needed
@@ -220,6 +208,34 @@ func (s *IntegrationService) syncNode(ctx context.Context, comp HSMComponent, ma
 	return nil
 }
 
+// isSyncedNode reports whether the sync keeps a node for an HSM component.
+func isSyncedNode(comp HSMComponent) bool {
+	return comp.Type == "Node" && (comp.Role == "Compute" || comp.Role == "Application")
+}
+
+// bootMACs maps each component to the boot MAC the sync stores for it.
+func bootMACs(interfaces []HSMEthernetInterface) map[string]string {
+	macs := make(map[string]string)
+	for _, iface := range interfaces {
+		if iface.Type == "Node" {
+			macs[iface.ComponentID] = iface.MACAddress
+		}
+	}
+	return macs
+}
+
+// nodeSpecFromHSM is the node the sync stores for an HSM component.
+func nodeSpecFromHSM(comp HSMComponent, bootMAC string, groups []string) v1.NodeSpec {
+	return v1.NodeSpec{
+		XName:   comp.ID,
+		NID:     comp.NID,
+		BootMAC: bootMAC,
+		Role:    comp.Role,
+		SubRole: comp.SubRole,
+		Groups:  groups,
+	}
+}
+
 // needsUpdate checks if a node needs to be updated based on HSM data
 func (s *IntegrationService) needsUpdate(comp HSMComponent, macMap map[string]string, groups []string, existing *v1.Node) bool {
 	// Check if NID changed
@@ -247,72 +263,69 @@ func (s *IntegrationService) needsUpdate(comp HSMComponent, macMap map[string]st
 	return bootMAC != existing.Spec.BootMAC
 }
 
-// ResolveNodeByIdentifier resolves a node using HSM as fallback
+// ResolveNodeByIdentifier looks one node up in HSM and returns the node the
+// next sync would store for it, or an error wrapping ErrNotFound if that sync
+// would store none. The bootscript controller asks it after a node store miss,
+// so a node added to HSM since the last sync resolves on its first request.
+// The node is not stored; the sync still does that.
+//
+// The identifier is parsed as the controller parses it: an xname, a NID, or a
+// MAC address, in that order. Every read goes to HSM uncached, so the node is
+// built from one view of HSM, as a sync builds it.
 func (s *IntegrationService) ResolveNodeByIdentifier(ctx context.Context, identifier string) (*v1.Node, error) {
-	// First try to find in our local database
-	nodes, err := s.bootClient.GetNodes(ctx)
+	var comp *HSMComponent
+	var requestMAC string
+	var err error
+	nid, nidErr := strconv.Atoi(identifier)
+	switch {
+	case validation.ValidateXName(identifier):
+		comp, err = s.hsmClient.FetchComponent(ctx, identifier)
+	case nidErr == nil && nid >= 0:
+		comp, err = s.hsmClient.FetchComponentByNID(ctx, identifier)
+	case validation.ValidateMAC(identifier):
+		requestMAC = identifier
+		comp, err = s.componentByMAC(ctx, identifier)
+	default:
+		return nil, fmt.Errorf("identifier %q is not an xname, NID or MAC: %w", identifier, ErrNotFound)
+	}
 	if err != nil {
-		return nil, fmt.Errorf("failed to get nodes from boot service: %w", err)
+		return nil, fmt.Errorf("HSM lookup of %s: %w", identifier, err)
+	}
+	if !isSyncedNode(*comp) {
+		return nil, fmt.Errorf("HSM component %s is not a compute or application node: %w", comp.ID, ErrNotFound)
 	}
 
-	// Try to match by XName, NID, or MAC
-	for i := range nodes {
-		n := &nodes[i]
-		if n.Spec.XName == identifier {
-			return n, nil
-		}
-		if fmt.Sprintf("%d", n.Spec.NID) == identifier {
-			return n, nil
-		}
-		if n.Spec.BootMAC == identifier {
-			return n, nil
-		}
+	interfaces, err := s.hsmClient.FindEthernetInterfaces(ctx, "ComponentID", comp.ID)
+	if err != nil {
+		return nil, fmt.Errorf("HSM interfaces of %s: %w", comp.ID, err)
+	}
+	bootMAC := bootMACs(interfaces)[comp.ID]
+	if requestMAC != "" && !strings.EqualFold(bootMAC, requestMAC) {
+		return nil, fmt.Errorf("MAC %s is not the boot MAC of %s: %w", requestMAC, comp.ID, ErrNotFound)
 	}
 
-	// If not found locally, try HSM as fallback
-	s.logger.Printf("Node %s not found locally, checking HSM", identifier)
-
-	// Try to find by component ID
-	comp, err := s.hsmClient.GetComponent(ctx, identifier)
-	if err == nil {
-		return s.convertHSMComponentToNode(ctx, comp)
+	membership, err := s.hsmClient.FetchMembership(ctx, comp.ID)
+	if err != nil {
+		return nil, fmt.Errorf("HSM membership of %s: %w", comp.ID, err)
 	}
+	groups := append([]string(nil), membership.GroupLabels...)
 
-	// Try to find by MAC address
-	comp, err = s.hsmClient.GetComponentByMAC(ctx, identifier)
-	if err == nil {
-		return s.convertHSMComponentToNode(ctx, comp)
-	}
-
-	return nil, fmt.Errorf("node %s not found in boot service or HSM", identifier)
+	s.logger.Printf("Resolved node %s from HSM after a node store miss", comp.ID)
+	return &v1.Node{Spec: nodeSpecFromHSM(*comp, bootMAC, groups)}, nil
 }
 
-// convertHSMComponentToNode converts an HSM component to a Node (for fallback scenarios)
-func (s *IntegrationService) convertHSMComponentToNode(ctx context.Context, comp *HSMComponent) (*v1.Node, error) {
-	// Get MAC address
-	interfaces, err := s.hsmClient.GetEthernetInterfaces(ctx)
+// componentByMAC finds the component that holds a MAC address.
+func (s *IntegrationService) componentByMAC(ctx context.Context, mac string) (*HSMComponent, error) {
+	interfaces, err := s.hsmClient.FindEthernetInterfaces(ctx, "MACAddress", mac)
 	if err != nil {
-		return nil, fmt.Errorf("failed to get ethernet interfaces: %w", err)
+		return nil, err
 	}
-
-	var bootMAC string
 	for _, iface := range interfaces {
-		if iface.ComponentID == comp.ID {
-			bootMAC = iface.MACAddress
-			break
+		if strings.EqualFold(iface.MACAddress, mac) && iface.ComponentID != "" {
+			return s.hsmClient.FetchComponent(ctx, iface.ComponentID)
 		}
 	}
-
-	// Create a temporary node representation (not persisted)
-	return &v1.Node{
-		Spec: v1.NodeSpec{
-			XName:   comp.ID,
-			NID:     comp.NID,
-			BootMAC: bootMAC,
-			Role:    comp.Role,
-			SubRole: comp.SubRole,
-		},
-	}, nil
+	return nil, ErrNotFound
 }
 
 // HealthCheck performs health checks on HSM connectivity

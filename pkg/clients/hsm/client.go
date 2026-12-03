@@ -8,9 +8,11 @@ package hsm
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"log"
 	"net/http"
+	"net/url"
 	"strings"
 	"sync"
 	"time"
@@ -438,29 +440,74 @@ func (c *HSMClient) GetMembership(ctx context.Context, componentID string) (*HSM
 	return &membership, nil
 }
 
-// GetComponentByMAC finds a component by its MAC address
-func (c *HSMClient) GetComponentByMAC(ctx context.Context, macAddress string) (*HSMComponent, error) {
-	// Get ethernet interfaces to find the component ID
-	interfaces, err := c.GetEthernetInterfaces(ctx)
+// ErrNotFound reports that HSM has no record for a lookup.
+var ErrNotFound = errors.New("not found in HSM")
+
+// FindEthernetInterfaces returns the ethernet interfaces HSM lists for one
+// query filter, such as MACAddress or ComponentID, read uncached. HSM ignores
+// a filter key it does not know, so a caller checks each interface it gets.
+func (c *HSMClient) FindEthernetInterfaces(ctx context.Context, key, value string) ([]HSMEthernetInterface, error) {
+	var interfaces []HSMEthernetInterface
+	path := "/hsm/v2/Inventory/EthernetInterfaces?" + url.Values{key: {value}}.Encode()
+	if err := c.getUncached(ctx, path, &interfaces); err != nil {
+		return nil, err
+	}
+	return interfaces, nil
+}
+
+// FetchComponentByNID returns the node with a NID, read from HSM uncached.
+func (c *HSMClient) FetchComponentByNID(ctx context.Context, nid string) (*HSMComponent, error) {
+	var component HSMComponent
+	if err := c.getUncached(ctx, "/hsm/v2/State/Components/ByNID/"+url.PathEscape(nid), &component); err != nil {
+		return nil, err
+	}
+	return &component, nil
+}
+
+// FetchComponent returns the component with an xname, read from HSM uncached.
+func (c *HSMClient) FetchComponent(ctx context.Context, xname string) (*HSMComponent, error) {
+	var component HSMComponent
+	if err := c.getUncached(ctx, "/hsm/v2/State/Components/"+url.PathEscape(xname), &component); err != nil {
+		return nil, err
+	}
+	return &component, nil
+}
+
+// FetchMembership returns a component's group membership, read from HSM
+// uncached.
+func (c *HSMClient) FetchMembership(ctx context.Context, xname string) (*HSMMembership, error) {
+	var membership HSMMembership
+	if err := c.getUncached(ctx, "/hsm/v2/memberships/"+url.PathEscape(xname), &membership); err != nil {
+		return nil, err
+	}
+	return &membership, nil
+}
+
+// getUncached sends one GET to HSM, bypassing the client cache, and decodes the
+// JSON answer into dest. HSM's 404 becomes an error wrapping ErrNotFound.
+func (c *HSMClient) getUncached(ctx context.Context, path string, dest interface{}) error {
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, c.config.BaseURL+path, nil)
 	if err != nil {
-		return nil, fmt.Errorf("failed to get ethernet interfaces: %w", err)
+		return fmt.Errorf("failed to create HSM request: %w", err)
 	}
-
-	// Find the component ID for this MAC address
-	var componentID string
-	for _, iface := range interfaces {
-		if iface.MACAddress == macAddress {
-			componentID = iface.ComponentID
-			break
-		}
+	if err := c.addAuthHeader(ctx, req); err != nil {
+		return err
 	}
-
-	if componentID == "" {
-		return nil, fmt.Errorf("no component found for MAC address %s", macAddress)
+	resp, err := c.httpClient.Do(req)
+	if err != nil {
+		return fmt.Errorf("failed to call HSM: %w", err)
 	}
-
-	// Get the component details
-	return c.GetComponent(ctx, componentID)
+	defer resp.Body.Close() //nolint:errcheck
+	if resp.StatusCode == http.StatusNotFound {
+		return fmt.Errorf("%s %w", path, ErrNotFound)
+	}
+	if resp.StatusCode != http.StatusOK {
+		return fmt.Errorf("HSM returned status %d for %s", resp.StatusCode, path)
+	}
+	if err := json.NewDecoder(resp.Body).Decode(dest); err != nil {
+		return fmt.Errorf("failed to decode HSM response for %s: %w", path, err)
+	}
+	return nil
 }
 
 // Health checks if HSM is reachable and responding

@@ -24,6 +24,10 @@ type BootScriptController struct { //nolint:revive
 	client client.Client
 	logger *log.Logger
 	cache  *ScriptCache
+
+	// missProvider, when set, resolves a node at its source after the node
+	// store has no match, so a node added there since the last sync resolves.
+	missProvider NodeProvider
 }
 
 // NewBootScriptController creates a new controller instance
@@ -71,6 +75,13 @@ func (c *BootScriptController) GenerateBootScript(ctx context.Context, identifie
 	// Parse and resolve node identifier
 	nodeID := c.parseNodeIdentifier(identifier)
 	node, err := c.resolveNode(ctx, nodeID)
+	if err != nil && c.missProvider != nil {
+		if found, missErr := c.missProvider.ResolveNodeByIdentifier(ctx, identifier); missErr == nil {
+			node, err = found, nil
+		} else {
+			c.logger.Printf("Lookup after node resolution miss for %s: %v", identifier, missErr)
+		}
+	}
 	if err != nil {
 		return c.generateErrorScript(fmt.Sprintf("Node resolution failed: %v", err)), nil
 	}

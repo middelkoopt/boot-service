@@ -291,69 +291,6 @@ func TestHSMClient_GetMembershipsFailureRetainsCache(t *testing.T) {
 	}
 }
 
-// TestHSMClient_GetComponentByMAC tests finding a component by MAC address
-func TestHSMClient_GetComponentByMAC(t *testing.T) {
-	// Mock HSM server
-	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		switch r.URL.Path {
-		case "/hsm/v2/Inventory/EthernetInterfaces":
-			response := []HSMEthernetInterface{
-				{
-					MACAddress:  "00:1B:63:84:45:E6",
-					ComponentID: "x1000c0s0b0n0",
-					Type:        "Node",
-				},
-			}
-			w.Header().Set("Content-Type", "application/json")
-			json.NewEncoder(w).Encode(response) //nolint:errcheck
-
-		case "/hsm/v2/State/Components/x1000c0s0b0n0":
-			component := HSMComponent{
-				ID:      "x1000c0s0b0n0",
-				Type:    "Node",
-				State:   "Ready",
-				Enabled: true,
-				Role:    "Compute",
-				NID:     123,
-			}
-			w.Header().Set("Content-Type", "application/json")
-			json.NewEncoder(w).Encode(component) //nolint:errcheck
-
-		default:
-			t.Errorf("Unexpected path: %s", r.URL.Path)
-			http.NotFound(w, r)
-		}
-	}))
-	defer server.Close()
-
-	// Create client
-	config := DefaultHSMConfig()
-	config.BaseURL = server.URL
-
-	logger := log.New(os.Stdout, "test: ", log.LstdFlags)
-	client, err := NewHSMClient(config, logger)
-	if err != nil {
-		t.Fatalf("Failed to create HSM client: %v", err)
-	}
-
-	// Test getting component by MAC
-	ctx := context.Background()
-	component, err := client.GetComponentByMAC(ctx, "00:1B:63:84:45:E6")
-	if err != nil {
-		t.Fatalf("Failed to get component by MAC: %v", err)
-	}
-
-	if component.ID != "x1000c0s0b0n0" {
-		t.Errorf("Expected ID x1000c0s0b0n0, got %s", component.ID)
-	}
-
-	if component.NID != 123 {
-		t.Errorf("Expected NID 123, got %d", component.NID)
-	}
-
-	t.Logf("✅ Found component %s by MAC address", component.ID)
-}
-
 // TestHSMClient_Cache tests caching functionality, through the single
 // component lookup: the full component list is always read from HSM.
 func TestHSMClient_Cache(t *testing.T) {
