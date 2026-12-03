@@ -79,6 +79,9 @@ func NewIntegrationServiceWithClient(hsmClient *HSMClient, config IntegrationCon
 }
 
 // SyncNodesFromHSM synchronizes node data from HSM to the boot service
+//
+// Each sync reads HSM afresh. A failed read returns before the node store is
+// touched, so the boot service keeps serving the nodes it stored last.
 func (s *IntegrationService) SyncNodesFromHSM(ctx context.Context) error {
 	s.logger.Printf("Starting HSM node synchronization")
 

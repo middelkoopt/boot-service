@@ -354,7 +354,8 @@ func TestHSMClient_GetComponentByMAC(t *testing.T) {
 	t.Logf("✅ Found component %s by MAC address", component.ID)
 }
 
-// TestHSMClient_Cache tests caching functionality
+// TestHSMClient_Cache tests caching functionality, through the single
+// component lookup: the full component list is always read from HSM.
 func TestHSMClient_Cache(t *testing.T) {
 	callCount := 0
 
@@ -362,17 +363,13 @@ func TestHSMClient_Cache(t *testing.T) {
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) { //nolint:revive
 		callCount++
 
-		response := HSMResponse{
-			Components: []HSMComponent{
-				{
-					ID:      "x1000c0s0b0n0",
-					Type:    "Node",
-					State:   "Ready",
-					Enabled: true,
-					Role:    "Compute",
-					NID:     123,
-				},
-			},
+		response := HSMComponent{
+			ID:      "x1000c0s0b0n0",
+			Type:    "Node",
+			State:   "Ready",
+			Enabled: true,
+			Role:    "Compute",
+			NID:     123,
 		}
 
 		w.Header().Set("Content-Type", "application/json")
@@ -394,9 +391,9 @@ func TestHSMClient_Cache(t *testing.T) {
 	ctx := context.Background()
 
 	// First call should hit the server
-	_, err = client.GetComponents(ctx)
+	_, err = client.GetComponent(ctx, "x1000c0s0b0n0")
 	if err != nil {
-		t.Fatalf("Failed to get components: %v", err)
+		t.Fatalf("Failed to get component: %v", err)
 	}
 
 	if callCount != 1 {
@@ -404,9 +401,9 @@ func TestHSMClient_Cache(t *testing.T) {
 	}
 
 	// Second call should use cache
-	_, err = client.GetComponents(ctx)
+	_, err = client.GetComponent(ctx, "x1000c0s0b0n0")
 	if err != nil {
-		t.Fatalf("Failed to get components: %v", err)
+		t.Fatalf("Failed to get component: %v", err)
 	}
 
 	if callCount != 1 {
@@ -417,9 +414,9 @@ func TestHSMClient_Cache(t *testing.T) {
 	time.Sleep(250 * time.Millisecond)
 
 	// Third call should hit server again
-	_, err = client.GetComponents(ctx)
+	_, err = client.GetComponent(ctx, "x1000c0s0b0n0")
 	if err != nil {
-		t.Fatalf("Failed to get components: %v", err)
+		t.Fatalf("Failed to get component: %v", err)
 	}
 
 	if callCount != 2 {

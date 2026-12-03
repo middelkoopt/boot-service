@@ -240,14 +240,10 @@ func NewHSMClient(config HSMConfig, logger *log.Logger) (*HSMClient, error) {
 	}, nil
 }
 
-// GetComponents retrieves all components from HSM
+// GetComponents retrieves all components from HSM. It always reads HSM: the
+// node sync calls it each interval, and a cached list would make the next
+// sync reuse the previous one's answer.
 func (c *HSMClient) GetComponents(ctx context.Context) ([]HSMComponent, error) {
-	// Check cache first
-	if data, found := c.cache.GetComponent("all_components"); found {
-		c.logger.Printf("HSM components cache hit")
-		return data.([]HSMComponent), nil
-	}
-
 	url := fmt.Sprintf("%s/hsm/v2/State/Components", c.config.BaseURL)
 
 	req, err := http.NewRequestWithContext(ctx, "GET", url, nil)
@@ -273,9 +269,6 @@ func (c *HSMClient) GetComponents(ctx context.Context) ([]HSMComponent, error) {
 	if err := json.NewDecoder(resp.Body).Decode(&hsmResp); err != nil {
 		return nil, fmt.Errorf("failed to decode HSM response: %w", err)
 	}
-
-	// Cache the result
-	c.cache.SetComponent("all_components", hsmResp.Components)
 
 	c.logger.Printf("Retrieved %d components from HSM", len(hsmResp.Components))
 	return hsmResp.Components, nil
@@ -327,14 +320,9 @@ func (c *HSMClient) GetComponent(ctx context.Context, componentID string) (*HSMC
 	return &component, nil
 }
 
-// GetEthernetInterfaces retrieves all ethernet interfaces from HSM
+// GetEthernetInterfaces retrieves all ethernet interfaces from HSM. It always
+// reads HSM, as GetComponents does.
 func (c *HSMClient) GetEthernetInterfaces(ctx context.Context) ([]HSMEthernetInterface, error) {
-	// Check cache first
-	if data, found := c.cache.GetEthernet("all_ethernet"); found {
-		c.logger.Printf("HSM ethernet interfaces cache hit")
-		return data.([]HSMEthernetInterface), nil
-	}
-
 	url := fmt.Sprintf("%s/hsm/v2/Inventory/EthernetInterfaces", c.config.BaseURL)
 
 	req, err := http.NewRequestWithContext(ctx, "GET", url, nil)
@@ -360,9 +348,6 @@ func (c *HSMClient) GetEthernetInterfaces(ctx context.Context) ([]HSMEthernetInt
 	if err := json.NewDecoder(resp.Body).Decode(&interfaces); err != nil {
 		return nil, fmt.Errorf("failed to decode HSM response: %w", err)
 	}
-
-	// Cache the result
-	c.cache.SetEthernet("all_ethernet", interfaces)
 
 	c.logger.Printf("Retrieved %d ethernet interfaces from HSM", len(interfaces))
 	return interfaces, nil
